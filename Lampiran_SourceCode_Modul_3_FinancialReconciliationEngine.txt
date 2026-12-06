@@ -1,0 +1,130 @@
+/*
+ * ============================================================================
+ * LAMPIRAN SOURCE CODE HAKI (PROGRAM KOMPUTER) - MODUL 3
+ * ============================================================================
+ * Judul Modul        : Rekonsiliasi & Segregasi Finansial Multi-Kanal Berbasis
+ *                      Dynamic Suffix Code (Dual-Path Reconciler)
+ * Nama Berkas        : FinancialReconciliationEngine.js
+ * Bahasa Pemrograman : JavaScript (Server-Side Hook / Embedded Go Runtime)
+ * Afiliasi Penelitian: LP2M Universitas Negeri Makassar (UNM)
+ * Sifat Dokumen      : Lampiran Kode Sumber Penelitian Akademik (Steril Merek)
+ *
+ * PRINSIP KERJA UTAMA MODUL:
+ * 1. Menerima sinyal transaksi masuk melalui endpoint REST POST dari dua jalur
+ *    kanal berbeda (Android Listener maupun Payment Gateway Webhook).
+ * 2. Menerapkan Kontrol Idempotensi: Menghitung hash kriptografis SHA-256 dari
+ *    kombinasi (entity_id + transaction_ref + amount) dan mengeceknya di basis
+ *    data guna mencegah pencatatan ganda (race condition / duplicate delivery).
+ * 3. Menerapkan Algoritma Segregasi Multi-Pos: Menghitung operasi matematika
+ *    Modulo 1000 (rawAmount % 1000) untuk mengekstrak 3 digit kode unik akhir.
+ * 4. Memetakan 3-digit kode unik terhadap tabel master "financial_configs" untuk
+ *    menentukan kategori pos dana sasaran (atau Kas Umum jika tidak terpaut).
+ * 5. Membukukan mutasi kas terverifikasi ke koleksi "cash_mutations" yang
+ *    secara otomatis memicu pembaruan real-time ke dashboard klien.
+ * ============================================================================
+ */
+
+/**
+ * BAGIAN 1: REGISTRASI ENDPOINT REST WEBHOOK REKONSILIASI
+ * Mendaftarkan rute HTTP POST /api/v1/reconcile-transaction pada router peladen.
+ */
+routerAdd("POST", "/api/v1/reconcile-transaction", (c) => {
+
+    // --- BAGIAN 2: EKSTRAKSI & VALIDASI PAYLOAD MASUK ---
+    // Membaca JSON request body yang dikirim oleh kanal pengirim (Android/Gateway)
+    const payload = $apis.requestInfo(c).data;
+
+    const rawAmount = Number(payload.amount);
+    const sourceChannel = payload.source || "UNKNOWN_GATEWAY";
+    const transactionReference = payload.transaction_ref || "";
+    const entityId = payload.entity_id;
+
+    // Validasi wajib: Nominal transaksi dan ID entitas tidak boleh kosong
+    if (!rawAmount || !entityId) {
+        return c.json(400, {
+            status: "error",
+            message: "Parameter nominal dan entitas wajib."
+        });
+    }
+
+    // --- BAGIAN 3: KONTROL IDEMPOTENSI KRIPTOGRAFIS (SHA-256) ---
+    // Prinsip Kerja:
+    // Membentuk sidik jari unik (signature) transaksi agar sinyal yang datang
+    // berulang kali dari Dual-Path channel hanya dicatat tepat satu kali.
+    const idempotencySignature = $security.sha256(
+        entityId + "_" + transactionReference + "_" + rawAmount
+    );
+
+    // Periksa apakah sidik jari transaksi sudah tersimpan di tabel cash_mutations
+    const existingRecord = $app.dao().findFirstRecordByFilter(
+        "cash_mutations",
+        "idempotency_hash = {:hash}",
+        { hash: idempotencySignature }
+    );
+
+    if (existingRecord) {
+        // Hentikan proses penulisan baru dan kembalikan ID mutasi yang sudah ada
+        return c.json(200, {
+            status: "ignored",
+            message: "Transaksi telah tercatat sebelumnya (Idempotent Hit).",
+            mutation_id: existingRecord.getId()
+        });
+    }
+
+    // --- BAGIAN 4: ALGORITMA SEGREGASI MULTI-POS (MODULO 1000) ---
+    // Prinsip Kerja:
+    // Mengambil 3 digit paling belakang dari nominal transaksi (misal: Rp 50.125 -> 125)
+    // untuk memetakan alokasi pos dana pada satu rekening tunggal.
+    const uniqueSuffix = rawAmount % 1000;
+    let targetCategory = "Kas Umum Operasional"; // Kategori alokasi default
+    let targetConfigId = null;
+
+    if (uniqueSuffix > 0) {
+        try {
+            // Cari kecocokan kode unik aktif pada tabel master konfigurasi entitas
+            const configRecord = $app.dao().findFirstRecordByFilter(
+                "financial_configs",
+                "entity_id = {:entityId} && unique_code = {:code} && is_active = true",
+                { entityId: entityId, code: uniqueSuffix }
+            );
+
+            if (configRecord) {
+                targetCategory = configRecord.getString("pos_name");
+                targetConfigId = configRecord.getId();
+            }
+        } catch (err) {
+            // Fallback aman: Jika tidak ada pos khusus yang cocok, masukkan ke Kas Umum
+            targetCategory = "Kas Umum (Suffix Terpaut)";
+        }
+    }
+
+    // --- BAGIAN 5: PEMBUKUAN KE LEDGER BASIS DATA PUSAT ---
+    // Membuat record mutasi baru pada koleksi "cash_mutations" beserta metadata audit
+    const CashMutationCollection = $app.dao().findCollectionByNameOrId("cash_mutations");
+    const newMutation = new Record(CashMutationCollection);
+
+    newMutation.set("entity_id", entityId);
+    newMutation.set("date", new Date().toISOString());
+    newMutation.set("type", "Income");
+    newMutation.set("category", targetCategory);
+    newMutation.set("amount", rawAmount);
+    newMutation.set("unique_code", uniqueSuffix);
+    newMutation.set("source", sourceChannel);
+    newMutation.set("idempotency_hash", idempotencySignature);
+    newMutation.set("config_reference_id", targetConfigId);
+    newMutation.set("is_reconciled", true);
+
+    // Simpan transaksi ke SQLite WAL (otomatis memancarkan event real-time ke klien)
+    $app.dao().saveRecord(newMutation);
+
+    // --- BAGIAN 6: RESPONS SUKSES TERVERIFIKASI ---
+    return c.json(201, {
+        status: "success",
+        message: "Mutasi berhasil direkonsiliasi ke pos target.",
+        data: {
+            mutation_id: newMutation.getId(),
+            category_allocated: targetCategory,
+            suffix: uniqueSuffix
+        }
+    });
+});
